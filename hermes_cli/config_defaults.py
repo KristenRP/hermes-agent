@@ -2498,6 +2498,13 @@ DEFAULT_CONFIG = {
         # tick forever. Set 0 to disable the sweep.
         "done_sub_retention_days": 30,
     },
+    # Founder Delegate lifecycle classification is deliberately inert by
+    # default. Enabling a future authorized transport must be an explicit,
+    # separately reviewed change; this config never selects a model/provider.
+    "founder_delegate": {
+        "enabled": False,
+        "dry_run": True,
+    },
 
     # execute_code settings — controls the tool used for programmatic tool calls.
     "code_execution": {
