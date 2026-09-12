@@ -1122,6 +1122,87 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
+# Cached PR state for this dispatcher tick — avoids redundant API calls when
+# multiple comments on the same card cite different PRs that we've already
+# verified within a single dispatch pass.
+_PR_STATE_CACHE: dict[str, bool] = {}
+
+
+def _is_pr_open(pr_url: str) -> bool:
+    """"Return True iff the referenced GitHub PR is actually still open.
+
+    Resolves the owner/repo/pr_number from the URL via the existing regex
+    constant, then queries the GitHub REST API (``/repos/{owner}/{repo}/pulls/{num}``).
+    Returns ``False`` on any failure (auth error, 404, network timeout, parse
+    error): **fail-open** — if we can't confirm the PR is live, we do not
+    block respawning. This prevents stale evidence comments from locking out
+    valid work indefinitely.
+
+    Uses an optional GitHub token via ``HERMES_GITHUB_TOKEN`` env var; falls
+    back to unauthenticated requests (60 req/h, sufficient for most setups).
+    """
+    try:
+        return _check_pr_open_impl(pr_url)
+    except Exception:
+        # Fail open: ambiguity → do not guard.
+        return False
+
+
+def _check_pr_open_impl(pr_url: str) -> bool:
+    """"Internal implementation with docstring-style typing for testability."""
+    # Reuse the existing regex to extract owner/repo/pr_number without adding
+    # a second pattern — fast path: use the module-level constant directly.
+    match = _RESPAWN_GUARD_PR_URL_RE.search(pr_url)
+    if not match:
+        return False
+
+    # pr_url is already constrained to the repo scope, so group indices are
+    # fixed: groups 1=owner, 2=repo, 3=pr_number.
+    full_match = match.group(0)
+    parts = full_match.rstrip("/").split("/")
+    if len(parts) < 3:
+        return False
+    owner, repo, pr_num = parts[-3], parts[-2], parts[-1]
+
+    cache_key = f"{owner}/{repo}/{pr_num}"
+    if cache_key in _PR_STATE_CACHE:
+        return _PR_STATE_CACHE[cache_key]
+
+    try:
+        pr_state = _github_pull_state(owner, repo, int(pr_num))
+    except Exception:
+        pr_state = None  # fail open on any API failure
+    result = pr_state == "open"
+    _PR_STATE_CACHE[cache_key] = result
+    return result
+
+
+def _github_pull_state(owner: str, repo: str, num: int) -> Optional[str]:
+    """"Return the PR state string ('open'/'closed') or None on failure."""
+    import urllib.request
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}"
+
+    headers: dict[str, str] = {"Accept": "application/vnd.github.v3+json"}
+    token = os.environ.get("HERMES_GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"token {token}"
+
+    req = urllib.request.Request(api_url, headers=headers)
+    resp = urllib.request.urlopen(req, timeout=10)
+    data = resp.read()
+
+    import json
+    try:
+        body = json.loads(data.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+    state = body.get("state") if isinstance(body, dict) else None
+    if state not in ("open", "closed"):
+        return None
+    return state
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -1204,13 +1285,22 @@ def check_respawn_guard(
             return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    #    Before guarding, verify the PR is actually still open. Blind text-match
+    #    locks out valid work (e.g. an orchestration root card citing its own
+    #    evidence as a checkpoint). If the PR is closed / merged / missing, or
+    #    if GitHub API access fails (auth, network), do NOT guard — fail open.
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
     for c in conn.execute(
         "SELECT body FROM task_comments WHERE task_id = ? AND created_at >= ?",
         (task_id, pr_cutoff),
     ).fetchall():
-        if c["body"] and _RESPAWN_GUARD_PR_URL_RE.search(c["body"]):
-            return "active_pr"
+        if not c.get("body"):
+            continue
+        match = _RESPAWN_GUARD_PR_URL_RE.search(c["body"])
+        if match:
+            pr_url = match.group(0)
+            if _is_pr_open(pr_url):
+                return "active_pr"
 
     return None
 
