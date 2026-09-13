@@ -444,6 +444,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # so retries must be measured from the active task_runs row.
         elapsed = now - int(row["active_started_at"])
         limit = int(row["max_runtime_seconds"])
+        if limit <= 0:
+            continue
         if elapsed < limit:
             continue
 
@@ -1049,13 +1051,25 @@ def _record_task_failure(
                 )
             # Timeout/crash path's caller already emitted its own event.
             if end_run:
+                run_metadata = {
+                    "failures": failures,
+                    "retry_status": retry_status,
+                }
+                event_payload = {
+                    "error": error,
+                    "failures": failures,
+                    "retry_status": retry_status,
+                }
+                if event_payload_extra:
+                    run_metadata.update(event_payload_extra)
+                    event_payload.update(event_payload_extra)
                 run_id = _kb._end_run(
                     conn, task_id, outcome=outcome, status=outcome, error=error,
-                    metadata={"failures": failures, "retry_status": retry_status},
+                    metadata=run_metadata,
                 )
                 _kb._append_event(
                     conn, task_id, outcome,
-                    {"error": error, "failures": failures, "retry_status": retry_status},
+                    event_payload,
                     run_id=run_id,
                 )
             return False

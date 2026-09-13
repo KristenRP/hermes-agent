@@ -328,6 +328,35 @@ def _fmt_review_requested(ev, n) -> tuple:
     return f"👀 {n.head} ready for review — {n.title}{handoff}", wake_handoff, None
 
 
+def _fmt_timed_out(ev, n) -> tuple:
+    payload = ev.payload or {}
+    budget_used = payload.get("budget_used")
+    budget_max = payload.get("budget_max")
+    if budget_used is not None and budget_max is not None:
+        return (
+            f"⏱ {n.head} iteration budget exhausted "
+            f"({int(budget_used)}/{int(budget_max)}); will retry",
+            None,
+            None,
+        )
+    limit = payload.get("limit_seconds")
+    if limit is None and n.task is not None:
+        task_limit = getattr(n.task, "max_runtime_seconds", None)
+        if task_limit is not None and int(task_limit) > 0:
+            limit = int(task_limit)
+    if limit is not None and int(limit) > 0:
+        return (
+            f"⏱ {n.head} timed out (max_runtime={int(limit)}s); will retry",
+            None,
+            None,
+        )
+    return (
+        f"⏱ {n.head} timed out (no wall-clock limit configured); will retry",
+        None,
+        None,
+    )
+
+
 def _fmt_changes_requested(ev, n) -> tuple:
     payload = ev.payload or {}
     reason = _safe_review_reason(payload.get("reason"))
@@ -351,9 +380,7 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, "_KanbanNotification"], tuple]] = {
         f"✖ {n.head} gave up after repeated spawn failures{_clip(ev, 'error', _NL, 200)}", None, None,
     ),
     "crashed": lambda ev, n: (f"✖ {n.head} worker crashed (pid gone); dispatcher will retry", None, None),
-    "timed_out": lambda ev, n: (
-        f"⏱ {n.head} timed out (max_runtime={int(_payload(ev, 'limit_seconds') or 0)}s); will retry", None, None,
-    ),
+    "timed_out": _fmt_timed_out,
     "status": lambda ev, n: (f"🔄 {n.head} → {_payload(ev, 'status') or ''}", None, None),
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
